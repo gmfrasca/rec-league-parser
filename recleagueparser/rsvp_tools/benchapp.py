@@ -1,9 +1,10 @@
 from recleagueparser.rsvp_tools import exceptions as rsvptoolexceptions
 from recleagueparser.rsvp_tools.rsvp_tool import RsvpTool
 from bs4 import BeautifulSoup
+from requests.exceptions import RequestException
 from re import sub
-from decimal import Decimal
-from functools import reduce
+from decimal import Decimal, InvalidOperation
+from functools import reduce, wraps
 import logging
 import sys
 import re
@@ -11,8 +12,6 @@ import re
 
 DEFAULT_URL = 'https://old.benchapp.com'
 GRAPHQL_URL = 'https://graphql.benchapp.com/graphql'
-LOGIN_URL = '/player-area/login.php'
-LOGOUT_URL = '/logout'
 NEXT_GAME_URL = '/schedule/next-event'
 CHECKIN_URL = '/schedule-area/ajax/setAttendance.php'
 FINANCES_URL = '/team/finances/fees/index.html'
@@ -30,64 +29,173 @@ mutation login($input: LoginInput!) {
 }
 """
 
+TEAMS_QUERY = """
+query attendanceTeams {
+  me {
+    teams {
+      id
+      name
+      seasons { id }
+      latestSeason { id }
+    }
+    lastTeam { id }
+    lastSeason { id }
+  }
+}
+"""
+
+NEXT_EVENT_QUERY = """
+query attendanceNextEvent($input: EventsInput!) {
+  events(input: $input, take: 1, skip: 0) {
+    id
+  }
+}
+"""
+
+ATTENDANCE_QUERY = """
+query attendancePlayers($id: Int!, $take: Int!, $skip: Int!) {
+  event(id: $id) {
+    id
+    players(
+      returnBothTeamsPlayers: false
+      statuses: [In, Out, Wait, Unknown, NoShow]
+      take: $take
+      skip: $skip
+    ) {
+      id
+      playerName
+      position
+      status
+      note
+      dateAndTime { full }
+    }
+  }
+}
+"""
+
+ATTENDANCE_STATUSES = {
+    'In': 'attending',
+    'Out': 'notAttending',
+    'NoShow': 'notAttending',
+    'Wait': 'waitlist',
+    'Unknown': 'unknown',
+}
+HOCKEY_POSITIONS = {'Goalie': 'G', 'Forward': 'F', 'Defence': 'D'}
+
+
+def log_legacy_errors(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except (RequestException, AttributeError, ValueError, TypeError,
+                InvalidOperation,
+                IndexError, KeyError, rsvptoolexceptions.CheckinException) as exc:
+            self._logger.warning("BenchApp legacy %s failed: %s",
+                                 method.__name__, exc)
+            return None
+    return wrapped
+
 
 class BenchApp(RsvpTool):
 
-    def __init__(self, username, password, **kwargs):
+    def __init__(self, username, password, team_id=None, season_id=None,
+                 **kwargs):
+        self.team_id = team_id
+        self.season_id = season_id
+        self.next_event = None
+        self.next_game_data = None
+        self.next_game = None
+        self.finance_page = None
         super(BenchApp, self).__init__(username, password, DEFAULT_URL,
                                        **kwargs)
-        self.next_game_data = None
-        self.retrieve_next_game_page()
+        self._select_team()
+        self.get_next_game_data()
         self.retrieve_finances_page()
+
+    def _graphql(self, operation, query, variables=None):
+        resp = self.session.post(
+            GRAPHQL_URL,
+            json={
+                "operationName": operation,
+                "query": query,
+                "variables": variables or {},
+            },
+            timeout=60,
+        )
+        resp.raise_for_status()
+        result = resp.json()
+        if not isinstance(result, dict):
+            raise RuntimeError(f"BenchApp {operation} returned invalid JSON data")
+        if result.get("errors"):
+            messages = "; ".join(
+                error.get("message", "Unknown error")
+                for error in result["errors"])
+            raise RuntimeError(f"BenchApp {operation} failed: {messages}")
+        data = result.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"BenchApp {operation} did not return data")
+        return data
 
     def login(self):
         if self._logged_in:
             self._logger.info("Already logged into BenchApp")
             return
-        try:
-            self._logger.info("Logging into BenchApp")
-            resp = self.session.post(
-                GRAPHQL_URL,
-                json={
-                    "operationName": "login",
-                    "query": LOGIN_MUTATION,
-                    "variables": {
-                        "input": {
-                            "email": self.username.strip(),
-                            "password": self.password,
-                        },
-                    },
-                },
-                timeout=60,
-            )
-            resp.raise_for_status()
-            result = resp.json()
-            if result.get("errors"):
-                messages = "; ".join(
-                    error.get("message", "Unknown error")
-                    for error in result["errors"])
-                raise RuntimeError(f"BenchApp login failed: {messages}")
-            login = (result.get("data") or {}).get("login") or {}
-            token = login.get("token")
-            if not isinstance(token, str) or not token.strip():
-                raise RuntimeError("BenchApp login did not return an access token")
+        self._logger.info("Logging into BenchApp")
+        data = self._graphql("login", LOGIN_MUTATION, {
+            "input": {
+                "email": self.username.strip(),
+                "password": self.password,
+            },
+        })
+        token = (data.get("login") or {}).get("token")
+        if not isinstance(token, str) or not token.strip():
+            raise RuntimeError("BenchApp login did not return an access token")
+        self.session.headers.update({"Authorization": f"Bearer {token}"})
+        self._logged_in = True
 
-            resp = self.session.get(
-                f"{self.baseurl}{LOGIN_URL}",
-                params={"accessToken": token},
-                timeout=60,
-            )
-            resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, 'html.parser')
-            if soup.find('body', id='login') is not None:
-                raise RuntimeError("BenchApp legacy session login failed")
-            self._logged_in = True
-        except Exception:
-            self._logger.warning("Could not log into Benchapp")
-            return
+    def _select_team(self):
+        me = self._graphql("attendanceTeams", TEAMS_QUERY).get("me")
+        if not isinstance(me, dict) or not isinstance(me.get("teams"), list):
+            raise RuntimeError("BenchApp did not return the account's teams")
+        teams = me["teams"]
+        if not teams:
+            raise RuntimeError("BenchApp account has no teams")
+        selected_id = self.team_id
+        if selected_id is None:
+            selected_id = (me.get("lastTeam") or {}).get("id")
+        team = next((team for team in teams
+                     if team["id"] == selected_id), None)
+        if team is None:
+            if self.team_id is not None:
+                raise ValueError("BenchApp team_id is not an account team")
+            if len(teams) != 1:
+                raise ValueError(
+                    "BenchApp has multiple teams; specify team_id")
+            team = teams[0]
+        seasons = {season["id"] for season in team["seasons"]}
+        selected_season = self.season_id
+        if selected_season is None:
+            last_season = (me.get("lastSeason") or {}).get("id")
+            selected_season = (last_season if last_season in seasons else
+                               (team.get("latestSeason") or {}).get("id"))
+        if selected_season not in seasons:
+            raise ValueError(
+                "BenchApp season_id must belong to the selected team")
+        self.team_id = team["id"]
+        self.season_id = selected_season
+        self.session.headers.update({
+            "selected-team-id": str(self.team_id),
+            "selected-season-id": str(self.season_id),
+        })
 
     def logout(self):
-        self.session.post("{0}{1}".FORMAT(self.baseurl, LOGOUT_URL))
+        self.session.headers.pop("Authorization", None)
+        self._logged_in = False
+        self.next_event = None
+        self.next_game_data = None
+        self.next_game = None
+        self.finance_page = None
 
     def parse_playeritem(self, playeritem):
         text = playeritem.findAll("a", {"href": "#profile"})[0]
@@ -101,87 +209,130 @@ class BenchApp(RsvpTool):
 
     @property
     def has_upcoming_game(self):
-        page = self.get_next_game_page().text
-        soup = BeautifulSoup(page, 'html.parser')
-        no_results_div = soup.find_all("div", {"class": "noResults"})
-        return len(no_results_div) == 0
+        self.get_next_game_data()
+        return self.next_event is not None
 
     def get_next_game_page(self):
+        if self.next_game is None:
+            self.retrieve_next_game_page()
         return self.next_game
 
+    @log_legacy_errors
     def retrieve_next_game_page(self):
         self.login()
         self._logger.info("Retrieving Next Game Page from BenchApp")
-        self.next_game = self.session.get('{0}{1}'.format(self.baseurl,
-                                                          NEXT_GAME_URL))
+        self.next_game = None
+        page = self.session.get(f"{self.baseurl}{NEXT_GAME_URL}", timeout=60)
+        page.raise_for_status()
+        self.next_game = page
+        return page
 
+    @log_legacy_errors
     def retrieve_finances_page(self):
         if self.finance:
             self.login()
             self._logger.info("Retrieving Finances Page from BenchApp")
-            self.finance_page = self.session.get('{0}{1}'.format(self.baseurl,
-                                                                 FINANCES_URL))
+            self.finance_page = None
+            page = self.session.get(f"{self.baseurl}{FINANCES_URL}", timeout=60)
+            page.raise_for_status()
+            self.finance_page = page
+            return page
 
     def get_finances_page(self):
+        if self.finance_page is None:
+            self.retrieve_finances_page()
         return self.finance_page
 
     def reset_game_data(self):
         self.next_game_data = None
-        self.retrieve_next_game_page()
+        self.next_event = None
+        self.next_game = None
+        self.get_next_game_data()
 
     def get_next_game_data(self):
         self._logger.info("Parsing Attendance data from BenchApp")
         if self.next_game_data is not None:
             return self.next_game_data
-        if self.has_upcoming_game is False:
-            return dict()
-        page = self.get_next_game_page().text
-        soup = BeautifulSoup(page, 'html.parser')
-        # These don't work anymore
-        # in_count = soup.find("div", {"class": "inCount"}).text
-        # out_count = soup.find("div", {"class": "outCount"}).text
-        # data = dict(in_count=in_count, out_count=out_count)
-        data = dict()
-        data['all'] = list()
-        for checkin_type in ['attending', 'notAttending',
-                             'waitlist', 'unknown']:
-            players = soup.find("ul", {"id": checkin_type})
-            playeritems = players.findAll("li", {"class": "playerItem"})
-            player_list = list()
-            for playeritem in playeritems:
-                player, date, position, note = self.parse_playeritem(playeritem)
-                player_list.append(dict(player=player, date=date, position=position, note=note))
-            data.update({checkin_type: player_list})
-            data['all'].extend(player_list)
+        self.login()
+        events = self._graphql("attendanceNextEvent", NEXT_EVENT_QUERY, {
+            "input": {
+                "teamId": self.team_id,
+                "seasonId": self.season_id,
+                "includeUpcoming": True,
+                "order": "asc",
+            },
+        }).get("events")
+        if not isinstance(events, list):
+            raise RuntimeError("BenchApp did not return upcoming events")
+        if not events:
+            self.next_game_data = {}
+            return self.next_game_data
+        event_id = events[0]["id"]
+        data = {key: [] for key in
+                ['attending', 'notAttending', 'waitlist', 'unknown', 'all']}
+        skip = 0
+        take = 100
+        seen = set()
+        while True:
+            event = self._graphql("attendancePlayers", ATTENDANCE_QUERY, {
+                "id": event_id, "take": take, "skip": skip,
+            }).get("event")
+            if (not isinstance(event, dict) or event.get("id") != event_id or
+                    not isinstance(event.get("players"), list)):
+                raise RuntimeError("BenchApp did not return event attendance")
+            players = event["players"]
+            for player in players:
+                if player["id"] in seen:
+                    raise RuntimeError(
+                        "BenchApp attendance pagination repeated a player")
+                seen.add(player["id"])
+                status = ATTENDANCE_STATUSES.get(player.get("status"))
+                if status is None:
+                    raise RuntimeError(
+                        f"Unknown BenchApp attendance status: "
+                        f"{player.get('status')}")
+                name = player.get("playerName")
+                if not isinstance(name, str) or not name.strip():
+                    raise RuntimeError("BenchApp attendance has no player name")
+                position = player.get("position")
+                item = {
+                    "player": name.strip(),
+                    "date": (player.get("dateAndTime") or {}).get("full"),
+                    "position": HOCKEY_POSITIONS.get(position, position),
+                    "note": player.get("note"),
+                }
+                data[status].append(item)
+                data["all"].append(item)
+            if len(players) < take:
+                break
+            skip += len(players)
+        self.next_event = events[0]
         self.next_game_data = data
         return data
 
     def moneytext_to_float(self, moneytext):
         return float(Decimal(sub(r'[^\d.-]', '', moneytext)))
 
+    @log_legacy_errors
     def get_team_fee_stats(self):
         if self.finance:
-            self._logger.info("Parsing TeamFee Stats from BenchApp")
-            page = self.get_finances_page().text
-            soup = BeautifulSoup(page, 'html.parser')
+            page = self.get_finances_page()
+            if page is None:
+                return None
+            soup = BeautifulSoup(page.text, 'html.parser')
             rosterlist = soup.find("table", {"id": "rosterList"})
-            footer = rosterlist.find("tfoot")
-            items = footer.find_all("td")
-
+            items = rosterlist.find("tfoot").find_all("td")
             paid = self.moneytext_to_float(items[2].text)
             fee = self.moneytext_to_float(items[1].text)
-
-            # Do calculations here
-            percent = 1.0
-            try:
-                percent = paid / fee
-            except ZeroDivisionError:
-                pass
+            percent = paid / fee if fee else 1.0
             return fee, paid, percent
         return 0, 0, 1.0
 
     def get_team_fee_progress(self):
-        fee, paid, percent = self.get_team_fee_stats()
+        stats = self.get_team_fee_stats()
+        if stats is None:
+            return None
+        fee, paid, percent = stats
         num_x = int(PROGRESS_BAR_CHARS * percent)
         num_rem = PROGRESS_BAR_CHARS - num_x
         x_string = '#' * num_x
@@ -285,67 +436,45 @@ class BenchApp(RsvpTool):
             return "No upcoming games found."
 
     def get_next_game_attendees_with_role(self, role):
-        self._logger.info("Getting next game's attendees with role: {}".format(role))
+        self._logger.info("Getting next game's attendees with role: %s", role)
         if self.has_upcoming_game:
             return "No upcoming games found."
-        
 
+    @log_legacy_errors
     def get_next_game_lines(self):
-        self._logger.debug("Getting next game's positions")
         self.login()
         if self.has_upcoming_game is False:
             return "No upcoming games found."
-        page = self.get_next_game_page().text
-        soup = BeautifulSoup(page, 'html.parser')
+        page = self.get_next_game_page()
+        if page is None:
+            return None
+        soup = BeautifulSoup(page.text, 'html.parser')
         controls = soup.find('div', {'class': 'mainControls'}).find_all('a')
         line_url = None
         for control in controls:
-            line_url = control.get('href') if \
-                control.get('href').startswith('/schedule/lines') else line_url
-        response = self.session.get('{0}{1}'.format(self.baseurl, line_url))
+            if control.get('href').startswith('/schedule/lines'):
+                line_url = control.get('href')
+        response = self.session.get(f"{self.baseurl}{line_url}", timeout=60)
+        response.raise_for_status()
         soup = BeautifulSoup(response.text, 'html.parser')
         lines = {
             'forwards': [
                 {
-                    'leftwing': self.get_player_in_line_pos(soup, 'fl1-lw'),
-                    'center': self.get_player_in_line_pos(soup, 'fl1-c'),
-                    'rightwing': self.get_player_in_line_pos(soup, 'fl1-rw')
-                },
-                {
-                    'leftwing': self.get_player_in_line_pos(soup, 'fl2-lw'),
-                    'center': self.get_player_in_line_pos(soup, 'fl2-c'),
-                    'rightwing': self.get_player_in_line_pos(soup, 'fl2-rw')
-                },
-                {
-                    'leftwing': self.get_player_in_line_pos(soup, 'fl3-lw'),
-                    'center': self.get_player_in_line_pos(soup, 'fl3-c'),
-                    'rightwing': self.get_player_in_line_pos(soup, 'fl3-rw')
-                },
-                {
-                    'leftwing': self.get_player_in_line_pos(soup, 'fl4-lw'),
-                    'center': self.get_player_in_line_pos(soup, 'fl4-c'),
-                    'rightwing': self.get_player_in_line_pos(soup, 'fl4-rw')
-                },
+                    'leftwing': self.get_player_in_line_pos(soup, f'fl{i}-lw'),
+                    'center': self.get_player_in_line_pos(soup, f'fl{i}-c'),
+                    'rightwing': self.get_player_in_line_pos(soup, f'fl{i}-rw'),
+                } for i in range(1, 5)
             ],
             'defense': [
                 {
-                    'left': self.get_player_in_line_pos(soup, 'dl1-ld'),
-                    'right': self.get_player_in_line_pos(soup, 'dl1-rd')
-                },
-                {
-                    'left': self.get_player_in_line_pos(soup, 'dl2-ld'),
-                    'right': self.get_player_in_line_pos(soup, 'dl2-rd')
-                },
-                {
-                    'left': self.get_player_in_line_pos(soup, 'dl3-ld'),
-                    'right': self.get_player_in_line_pos(soup, 'dl3-rd')
-                }
+                    'left': self.get_player_in_line_pos(soup, f'dl{i}-ld'),
+                    'right': self.get_player_in_line_pos(soup, f'dl{i}-rd'),
+                } for i in range(1, 4)
             ],
             'goalies': [
                 self.get_player_in_line_pos(soup, 'gl-1'),
                 self.get_player_in_line_pos(soup, 'gl-2'),
-            ]
-
+            ],
         }
         return self.construct_line_str(lines)
 
@@ -386,65 +515,52 @@ class BenchApp(RsvpTool):
         player_name = player_num.previous_sibling
         return player_name.strip()
 
+    @log_legacy_errors
     def try_checkin(self, name, status='in'):
         self.login()
         name = self.lookup_rsvp_user(name)
-        self._logger.info("RSVPing {} with status '{}'".format(name, status))
+        self._logger.info("RSVPing %s with status '%s'", name, status)
         if self.has_upcoming_game is False:
             return
-        page = self.get_next_game_page().text
-        soup = BeautifulSoup(page, 'html.parser')
-        players = soup.find_all('li',
-                                id=lambda x: x and x.startswith('player-'))
-        found = False
+        page = self.get_next_game_page()
+        if page is None:
+            return None
+        soup = BeautifulSoup(page.text, 'html.parser')
+        players = soup.find_all(
+            'li', id=lambda x: x and x.startswith('player-'))
         playeritem = None
-        self._logger.info("Looking up player {}".format(name))
         for player in players:
-            # Checkin By ID, exact match
-            if player.get('id').endswith(name) or \
-                    re.search(name.lower(), player.text.lower()) is not None:
-                # Multiple results, too ambigous so can't continue
-                if found:
+            if (player.get('id').endswith(name) or
+                    re.search(name.lower(), player.text.lower()) is not None):
+                if playeritem is not None:
                     raise rsvptoolexceptions.MultiplePlayersCheckinException(
                         "Multiple Players with same name found")
-                else:
-                    found = True
-                    playeritem = player
-        self._logger.info("Done searching")
-        if found:
-            self._logger.info(
-                "Found {}, attempting to RSVP with '{}'".format(name, status))
-            try:
-                checkin = playeritem.find("a", {"href": "#IN"})
-                checkin = playeritem.find(
-                    "div", {'class', 'contextualWrapper'})
-                checkin_fn = checkin.get('onclick', '')
-                params = checkin_fn.split(';')[0].split(')')[0].split('(')[1]
-                (teamID, seasonID, gameID, gameKey, playerID,
-                 ignore, refresh) = params.split(',')
-                data = dict(teamID=int(teamID),
-                            gameID=int(gameID),
-                            seasonID=int(seasonID),
-                            playerID=int(playerID),
-                            status=str(status),
-                            gameKey=gameKey.strip("'"))
-                self.session.get('{0}{1}'.format(DEFAULT_URL, CHECKIN_URL),
-                                 params=data)
-                self._logger.info("Success.")
-            except Exception:
-                raise rsvptoolexceptions.CheckinFailedException(
-                    "ERROR::Could not check in {0}".format(name))
-        else:
+                playeritem = player
+        if playeritem is None:
             raise rsvptoolexceptions.NoPlayerFoundCheckinException(
                 "ERROR::Could not find player {0}".format(name))
+        checkin = playeritem.find('div', {'class': 'contextualWrapper'})
+        checkin_fn = checkin.get('onclick', '')
+        params = checkin_fn.split(';')[0].split(')')[0].split('(')[1]
+        (teamID, seasonID, gameID, gameKey, playerID,
+         ignore, refresh) = params.split(',')
+        data = dict(teamID=int(teamID), gameID=int(gameID),
+                    seasonID=int(seasonID), playerID=int(playerID),
+                    status=str(status), gameKey=gameKey.strip("'"))
+        response = self.session.get(
+            f"{self.baseurl}{CHECKIN_URL}", params=data, timeout=60)
+        response.raise_for_status()
+        self._logger.info("Success.")
 
+    @log_legacy_errors
     def get_duty_assignment(self, duty_type="Drinks"):
-        self._logger.debug("Getting next game's data")
         self.login()
         if self.has_upcoming_game is False:
             return "No upcoming games found."
-        page = self.get_next_game_page().text
-        soup = BeautifulSoup(page, 'html.parser')
+        page = self.get_next_game_page()
+        if page is None:
+            return None
+        soup = BeautifulSoup(page.text, 'html.parser')
         duties = soup.find_all('div', {'class': 'duty tooltip'})
         for duty in duties:
             dtype = duty.find('div', {'class': 'type'}).text
@@ -453,18 +569,20 @@ class BenchApp(RsvpTool):
                 return dname
         return ""
 
+    @log_legacy_errors
     def get_all_duty_assignments(self):
-        self._logger.debug("Getting next game's data")
         self.login()
         if self.has_upcoming_game is False:
             return "No upcoming games found."
-        page = self.get_next_game_page().text
-        soup = BeautifulSoup(page, 'html.parser')
+        page = self.get_next_game_page()
+        if page is None:
+            return None
+        soup = BeautifulSoup(page.text, 'html.parser')
         duties_str = "Assigned Duties:"
-        duty_divs = soup.find_all('div', {'class': 'duty tooltip'})
-        if len(duty_divs) > 0:
-            for d in duty_divs:
-                duties_str = f"{duties_str}\r\n{d['title']}"
+        duties = soup.find_all('div', {'class': 'duty tooltip'})
+        if duties:
+            for duty in duties:
+                duties_str = f"{duties_str}\r\n{duty['title']}"
         else:
             duties_str = f"{duties_str}\r\nNo assignments"
         return duties_str
