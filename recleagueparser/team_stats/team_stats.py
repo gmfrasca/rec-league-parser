@@ -8,7 +8,12 @@ class TeamStats(object):
 
     STALE_TIME = 60
 
-    def __init__(self, league_id, season_id, **kwargs):
+    def __init__(self, league_id, season_id, playoff_spots=None, **kwargs):
+        if playoff_spots is not None and (
+                not isinstance(playoff_spots, int) or
+                isinstance(playoff_spots, bool) or playoff_spots < 0):
+            raise ValueError("playoff_spots must be a non-negative integer")
+        self.playoff_spots = playoff_spots
         self._logger = logging.getLogger(self.__class__.__name__)
         self.html_doc = None
         self.teams = list()
@@ -25,6 +30,18 @@ class TeamStats(object):
     @property
     def standings(self):
         return self.teams
+
+    def is_in_playoff_position(self, team):
+        """Check a Team selected from the current standings or get_team().
+
+        Use the provider's ranking. By default the top half of the division
+        (rounded up) qualifies. Set playoff_spots to override that cutoff.
+        """
+        standings = self.standings
+        spots = self.playoff_spots
+        if spots is None:
+            spots = (len(standings) + 1) // 2
+        return team in standings[:spots]
 
     @property
     def short_table(self):

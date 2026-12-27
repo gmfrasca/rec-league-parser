@@ -25,9 +25,10 @@ class DashPlatformTeamStats(TeamStats):
         'goals_against': 7
     }
 
-    def __init__(self, team_id, company_id, **kwargs):
+    def __init__(self, team_id, company_id, playoff_spots=None, **kwargs):
         super(DashPlatformTeamStats, self).__init__(
-            league_id=team_id, season_id=company_id)
+            league_id=team_id, season_id=company_id,
+            playoff_spots=playoff_spots)
 
     def get_stats_url(self, league_id, season_id):
         params = 'teamid={0}&company={1}'.format(league_id, season_id)
