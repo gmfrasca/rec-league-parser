@@ -3,6 +3,8 @@ from requests import get
 import datetime
 import logging
 
+from recleagueparser.team_stats.playoffs import playoff_status
+
 
 class TeamStats(object):
 
@@ -65,6 +67,17 @@ class TeamStats(object):
     def get_team_stats(self):
         """Get a string representation of the current stats"""
         return str(self)
+
+    def playoff_status(self, team, games, playoff_spots=None):
+        """Return 'clinched', 'in_contention' or 'eliminated' on points.
+
+        Pass a Team from these standings and the complete division schedule,
+        with each game listed once. Final and cancelled games are skipped.
+        Assumes 2 points for a win, 1 for a tie and 0 for a loss. Ties at
+        the cutoff can break either way. By default the top half qualify,
+        rounded up.
+        """
+        return playoff_status(self.standings, team, games, playoff_spots)
 
     def refresh_stats(self):
         """Reload the stats"""
